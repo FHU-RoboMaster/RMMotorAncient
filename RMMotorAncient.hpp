@@ -32,12 +32,12 @@ depends:
  *
  * @details 根据型号与反馈 ID 确定控制 ID 与槽位，接收反馈 CAN 帧并解码为
  *          Motor::Feedback；同一 CAN 总线、同一控制 ID 的电机命令拼成一个 8 字节帧，
- *          组内所有已构造的电机在本轮都写入命令后发送。
+ *          默认等组内成员全部写入，也可由指定电机触发发送。
  *          Determines the control ID and slot from the model and the feedback ID,
  *          receives the feedback CAN frames and decodes them into Motor::Feedback.
  *          Commands of motors on the same CAN bus with the same control ID are packed
- *          into one 8-byte frame, which is sent once every constructed motor of the
- *          group has written its command in the current round.
+ *          into one 8-byte frame. By default all members must write before transmission.
+ *          A group can instead select one motor to trigger transmission.
  */
 class RMMotorAncient : public Motor
 {
@@ -67,6 +67,9 @@ class RMMotorAncient : public Motor
     Model model;           ///< 电机型号 Motor model
     bool reverse;          ///< 为 true 时反馈与输出取反 True negates feedback and output
     uint16_t feedback_id;  ///< 电机反馈 CAN ID Motor feedback CAN ID
+    // 非零时由本电机触发整组发送，其他槽位到期清零。每组至多指定一个触发源。
+    // Nonzero selects this motor as the sole trigger and bounds the age of peer commands.
+    uint16_t group_trigger_timeout_ms = 0;
   };
 
   /**
@@ -92,6 +95,8 @@ class RMMotorAncient : public Motor
     uint8_t tx_buff[8]{};    ///< 拼包缓存 Packing buffer
     uint8_t pending_mask{};  ///< 本轮已写入命令的成员位图 Members that wrote this round
     uint8_t group_mask{};    ///< 组内已构造的成员位图 Members constructed in the group
+    uint8_t trigger_bit{};   ///< 零表示等待全组更新 Zero waits for all members
+    uint32_t updated_ms[4]{};
     LibXR::Mutex mutex;      ///< 保护本组拼包状态 Protects the packing state
   };
 
@@ -113,7 +118,7 @@ class RMMotorAncient : public Motor
   /**
    * @brief 构造 RMMotorAncient，由型号与反馈 ID 确定控制组和槽位，并注册反馈帧接收回调。
    *        Construct RMMotorAncient, determine the control group and slot from the model
-   * and the feedback ID, and register the feedback frame receive callback.
+   *        and the feedback ID, and register the feedback frame receive callback.
    *
    * @param can_bus 电机所在的 CAN 总线。
    *                CAN bus the motor is attached to.
@@ -123,7 +128,8 @@ class RMMotorAncient : public Motor
   RMMotorAncient(LibXR::CAN& can_bus,
                  const Param& param = {.model = RMMotorAncient::Model::MOTOR_M3508,
                                        .reverse = false,
-                                       .feedback_id = 0x201})
+                                       .feedback_id = 0x201,
+                                       .group_trigger_timeout_ms = 0})
       : param_(param), can_(std::addressof(can_bus))
   {
     reverse_flag_ = param_.reverse ? -1.0f : 1.0f;
@@ -161,6 +167,16 @@ class RMMotorAncient : public Motor
     {
       auto& group_state = GetMotorGroupState();
       LibXR::Mutex::LockGuard guard(group_state.mutex);
+      if (param_.group_trigger_timeout_ms != 0U)
+      {
+        ASSERT(group_state.trigger_bit == 0U);
+        if (group_state.trigger_bit != 0U)
+        {
+          bus_state_ = nullptr;
+          return;
+        }
+        group_state.trigger_bit = static_cast<uint8_t>(1U << num_);
+      }
       if (group_state.group_mask == 0U)
       {
         memset(group_state.tx_buff, 0, sizeof(group_state.tx_buff));
@@ -381,22 +397,16 @@ class RMMotorAncient : public Motor
   }
 
   /**
-   * @brief 将命令写入组帧缓存，组内所有成员都已写入时发送整帧。
-   *        Write the command into the group frame buffer and send the frame once all
-   *        members of the group have written.
+   * @brief 缓存本槽位，由指定电机或全组更新触发发送。
+   *        Cache this slot and send on the selected trigger or a complete group.
    *
    * @param ctrl_cmd 本电机的 16 位控制量。
    *                 16-bit control value of this motor.
    *
-   * @details 命令占用字节 `2 * num_` 与 `2 * num_ + 1`；
-   *          `pending_mask == group_mask` 时发送。
-   *          The command occupies bytes `2 * num_` and `2 * num_ + 1`; the frame is
-   *          sent when `pending_mask == group_mask`.
    */
   void PackAndSend(int16_t ctrl_cmd)
   {
     const uint8_t motor_bit = static_cast<uint8_t>(1U << num_);
-    bool should_send = false;
     LibXR::CAN::ClassicPack tx_pack{};
 
     {
@@ -405,25 +415,40 @@ class RMMotorAncient : public Motor
 
       group_state.tx_buff[2 * num_] = static_cast<uint8_t>((ctrl_cmd >> 8) & 0xFF);
       group_state.tx_buff[2 * num_ + 1] = static_cast<uint8_t>(ctrl_cmd & 0xFF);
-      group_state.pending_mask |= motor_bit;
-
-      if (group_state.group_mask != 0U &&
-          group_state.pending_mask == group_state.group_mask)
+      if (group_state.trigger_bit != 0U)
       {
-        tx_pack.id = config_param_.id_control;
-        tx_pack.type = LibXR::CAN::Type::STANDARD;
-        tx_pack.dlc = 8;
-        LibXR::Memory::FastCopy(tx_pack.data, group_state.tx_buff, sizeof(tx_pack.data));
-
-        group_state.pending_mask = 0U;
-        should_send = true;
+        const uint32_t now = LibXR::Timebase::GetMilliseconds();
+        group_state.updated_ms[num_] = now;
+        if (motor_bit != group_state.trigger_bit)
+        {
+          return;
+        }
+        // Unsigned subtraction handles tick wrap. Clear the cache itself on expiry.
+        for (size_t slot = 0; slot < 4; ++slot)
+        {
+          if (now - group_state.updated_ms[slot] >= param_.group_trigger_timeout_ms)
+          {
+            group_state.tx_buff[2 * slot] = 0;
+            group_state.tx_buff[2 * slot + 1] = 0;
+          }
+        }
       }
-    }
+      else
+      {
+        group_state.pending_mask |= motor_bit;
+        if (group_state.pending_mask != group_state.group_mask)
+        {
+          return;
+        }
+        group_state.pending_mask = 0U;
+      }
 
-    if (should_send)
-    {
-      SendData(tx_pack);
+      tx_pack.id = config_param_.id_control;
+      tx_pack.type = LibXR::CAN::Type::STANDARD;
+      tx_pack.dlc = 8;
+      LibXR::Memory::FastCopy(tx_pack.data, group_state.tx_buff, sizeof(tx_pack.data));
     }
+    SendData(tx_pack);
   }
 
  public:

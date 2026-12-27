@@ -23,9 +23,13 @@ RoboMaster CAN 电机驱动，支持旧版 GM6020 电压控制（0x1FF / 0x2FF�
 
 Each motor on a bus needs a unique feedback ID. GM6020 IDs 1–4 share `0x1FF` with the upper M2006 / M3508 group. Each frame holds signed 16-bit big-endian values in ascending feedback ID order. In `0x2FF`, bytes 0–1, 2–3 and 4–5 correspond to `0x209`, `0x20A` and `0x20B` respectively. Bytes 6–7 stay zero. Unsupported model and ID combinations neither register a receiver nor send commands.
 
-**每个周期都要更新组内所有电机。** 使用同一个 `LibXR::CAN` 对象和同一个控制 ID 的实例共享一帧。每台电机都调用过 `Control()`、`Relax()` 或 `Disable()` 后，驱动才发送这一帧。
+**默认等待组内所有电机更新。** 使用同一个 `LibXR::CAN` 对象和同一个控制 ID 的实例共享一帧。每台电机都调用过 `Control()`、`Relax()` 或 `Disable()` 后，驱动才发送这一帧。
 
-**Update every motor in the group each cycle.** Instances with the same `LibXR::CAN` object and control ID share a frame. The driver sends it once every motor in that group has received a call to `Control()`, `Relax()` or `Disable()`.
+**By default, update every motor in the group each cycle.** Instances with the same `LibXR::CAN` object and control ID share a frame. The driver sends it once every motor in that group has received a call to `Control()`, `Relax()` or `Disable()`.
+
+**指定触发源。** 同组最多一台电机设置非零 `group_trigger_timeout_ms`。该电机每次写入时发送合帧，其他电机只更新缓存。其他槽位各自到期后在触发时清零。触发源停止写入时整组停发。若 Pitch 每 1 ms 更新、摩擦轮每 2 ms 更新，可为 Pitch 设置 6，摩擦轮均设置 0。
+
+**Optional trigger.** Give one motor per group a positive `group_trigger_timeout_ms`. Its writes send a frame using the latest command from each peer. Each peer slot expires independently at the configured age. If the trigger stops writing, the group stops transmitting.
 
 ### 控制接口 / Control
 
@@ -68,7 +72,8 @@ The driver clamps the input to `[-1, 1]`. **Both modes send voltage commands to 
 RMMotorAncient(LibXR::CAN& can_bus,
                const Param& param = {.model = RMMotorAncient::Model::MOTOR_M3508,
                                      .reverse = false,
-                                     .feedback_id = 0x201});
+                                     .feedback_id = 0x201,
+                                     .group_trigger_timeout_ms = 0});
 ```
 
 - `can_bus` 传入 BSP 注册的 CAN 总线。Pass the CAN bus registered by the BSP.
@@ -96,6 +101,7 @@ modules:
           model: RMMotorAncient::Model::MOTOR_GM6020
           reverse: false
           feedback_id: 0x205
+          group_trigger_timeout_ms: 0
   - module: xiaoshuaijie/RMMotorAncient
     id: motor_steer_4
     args:
@@ -104,6 +110,7 @@ modules:
           model: RMMotorAncient::Model::MOTOR_GM6020
           reverse: false
           feedback_id: 0x209
+          group_trigger_timeout_ms: 0
 ```
 
 ## 5. 依赖与硬件 / Dependencies and hardware
