@@ -4,7 +4,7 @@
 /* === MODULE MANIFEST V2 ===
 module_description: RoboMaster CAN 电机驱动，支持旧版 GM6020 电压控制（0x1FF / 0x2FF，±30000）和 M2006 / M3508 电流控制。 / RoboMaster CAN driver for legacy GM6020 voltage control (0x1FF / 0x2FF, ±30000) and M2006 / M3508 current control.
 depends:
-- id: QDU-Robomaster/Motor
+- id: FHU-RoboMaster/Motor
   ref: same-or-dev
 === END MANIFEST === */
 // clang-format on

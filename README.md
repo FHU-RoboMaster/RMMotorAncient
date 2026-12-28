@@ -93,7 +93,7 @@ This `xrobot.yaml` example connects GM6020 motors 1 and 5 to `can1`. They use th
 
 ```yaml
 modules:
-  - module: xiaoshuaijie/RMMotorAncient
+  - module: FHU-RoboMaster/RMMotorAncient
     id: motor_steer_0
     args:
       - can_bus: can1
@@ -102,7 +102,7 @@ modules:
           reverse: false
           feedback_id: 0x205
           group_trigger_timeout_ms: 0
-  - module: xiaoshuaijie/RMMotorAncient
+  - module: FHU-RoboMaster/RMMotorAncient
     id: motor_steer_4
     args:
       - can_bus: can1
@@ -115,6 +115,6 @@ modules:
 
 ## 5. 依赖与硬件 / Dependencies and hardware
 
-- `QDU-Robomaster/Motor` 提供统一电机接口。Provides the common motor interface.
+- `FHU-RoboMaster/Motor` 提供统一电机接口。Provides the common motor interface.
 - LibXR 提供 CAN 收发和反馈快照。Provides CAN transport and feedback snapshots.
 - M2006、M3508 或旧版 GM6020 通过 BSP 注册的 CAN 总线连接。Connect the motors through a CAN bus registered with `XR_REGISTER`.
