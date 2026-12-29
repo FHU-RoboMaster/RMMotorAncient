@@ -54,6 +54,10 @@ The driver clamps the input to `[-1, 1]`. **Both modes send voltage commands to 
 
 ### 反馈 / Feedback
 
+驱动将 8 字节反馈帧和接收时间写入同一份快照。若最新帧长度异常，`Update()` 返回 `NO_RESPONSE` 并清零接收时间，直到收到有效帧。
+
+Each eight-byte frame shares a snapshot with its receive time. If the latest frame has an invalid length, `Update()` returns `NO_RESPONSE` and clears the timestamp until a valid frame arrives.
+
 `Update()` 从 LibXR 的 `LatestSnapshot` 读取最新反馈。编码器原始读数按 `raw / 8192 × 2π` 换算为单圈角度（rad），驱动不做零点补偿。需要校准时由上层处理。连续超过 255 次更新未收到新反馈时返回 `ErrorCode::NO_RESPONSE`。
 
 `Update()` reads the latest frame from LibXR's `LatestSnapshot`. It converts the encoder reading to a single-turn angle in radians using `raw / 8192 × 2π`. Apply any zero offset in the application. After more than 255 consecutive updates without fresh feedback, it returns `ErrorCode::NO_RESPONSE`.
@@ -65,6 +69,7 @@ The driver clamps the input to `[-1, 1]`. **Both modes send voltage commands to 
 | `torque` | 估算力矩 / Estimated torque (N·m) |
 | `temp` | 温度 / Temperature (°C) |
 | `state` | 收到反馈后置 1 / Set to 1 after receiving feedback |
+| `rx_us` | 解码帧接收时间，读取缓存时不变 / Frame arrival time in µs, unchanged on cached reads |
 
 ## 2. 构造接口 / Constructor
 

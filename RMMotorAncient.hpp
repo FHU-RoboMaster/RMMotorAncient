@@ -67,8 +67,8 @@ class RMMotorAncient : public Motor
     Model model;           ///< 电机型号 Motor model
     bool reverse;          ///< 为 true 时反馈与输出取反 True negates feedback and output
     uint16_t feedback_id;  ///< 电机反馈 CAN ID Motor feedback CAN ID
-    // 非零时由本电机触发整组发送，其他槽位到期清零。每组至多指定一个触发源。
-    // Nonzero selects this motor as the sole trigger and bounds the age of peer commands.
+    /// 非零时由本电机触发整组发送，其他槽位到期清零。每组至多指定一个触发源。
+    /// Nonzero selects this motor as the sole trigger and bounds peer command age (ms).
     uint16_t group_trigger_timeout_ms = 0;
   };
 
@@ -92,12 +92,12 @@ class RMMotorAncient : public Motor
    */
   struct MotorGroupState
   {
-    uint8_t tx_buff[8]{};    ///< 拼包缓存 Packing buffer
-    uint8_t pending_mask{};  ///< 本轮已写入命令的成员位图 Members that wrote this round
-    uint8_t group_mask{};    ///< 组内已构造的成员位图 Members constructed in the group
-    uint8_t trigger_bit{};   ///< 零表示等待全组更新 Zero waits for all members
-    uint32_t updated_ms[4]{};
-    LibXR::Mutex mutex;      ///< 保护本组拼包状态 Protects the packing state
+    uint8_t tx_buff[8]{};      ///< 拼包缓存 Packing buffer
+    uint8_t pending_mask{};    ///< 本轮已写入命令的成员位图 Members that wrote this round
+    uint8_t group_mask{};      ///< 组内已构造的成员位图 Members constructed in the group
+    uint8_t trigger_bit{};     ///< 零表示等待全组更新 Zero waits for all members
+    uint32_t updated_ms[4]{};  ///< 各槽位最近写入时间 / Last command per slot (ms)
+    LibXR::Mutex mutex;        ///< 保护本组拼包状态 Protects the packing state
   };
 
   /**
@@ -216,23 +216,23 @@ class RMMotorAncient : public Motor
    * @brief 解码最新的反馈帧并更新反馈。
    *        Decode the latest feedback frame and update the feedback.
    *
-   * @return 本次收到反馈或连续无反馈次数未超过 255 时为 `ErrorCode::OK`，否则为
-   *         `ErrorCode::NO_RESPONSE`。
-   *         `ErrorCode::OK` when feedback was received or the count of consecutive calls
-   *         without feedback has not exceeded 255, otherwise `ErrorCode::NO_RESPONSE`.
+   * @return 帧长异常或连续超过 255 次无新帧时返回 NO_RESPONSE，直到收到有效帧。
+   *         Returns NO_RESPONSE after a malformed frame or more than 255 missed
+   *         updates until a valid frame arrives. Otherwise returns OK.
    */
   LibXR::ErrorCode Update() override
   {
-    LibXR::CAN::ClassicPack pack;
-    bool get_feedback = false;
-    if (feedback_frame_.LoadLatest(pack))
+    TimedPack timed;
+    if (feedback_frame_.LoadLatest(timed))
     {
-      Decode(pack);
-      get_feedback = true;
-    }
-
-    if (get_feedback)
-    {
+      if (timed.pack.dlc != 8U)
+      {
+        feedback_.rx_us = 0;
+        no_response_count_ = NO_RESPONSE_THRESHOLD + 1U;
+        return LibXR::ErrorCode::NO_RESPONSE;
+      }
+      Decode(timed.pack);
+      feedback_.rx_us = timed.rx_us;
       no_response_count_ = 0U;
       return LibXR::ErrorCode::OK;
     }
@@ -294,6 +294,12 @@ class RMMotorAncient : public Motor
  private:
   static constexpr uint16_t NO_RESPONSE_THRESHOLD = 255U;
 
+  struct TimedPack
+  {
+    LibXR::CAN::ClassicPack pack{};
+    uint64_t rx_us{};
+  };
+
   uint8_t index_{};  ///< 控制组索引，对应不同控制 ID Control group index
   uint8_t num_{};    ///< 在 8 字节控制帧中的槽位编号 Slot number in the control frame
 
@@ -306,8 +312,7 @@ class RMMotorAncient : public Motor
 
   LibXR::CAN* can_;        ///< 所在 CAN 总线 CAN bus of the motor
   BusState* bus_state_{};  ///< 所在总线的共享状态 Shared state of the bus
-  LibXR::LatestSnapshot<LibXR::CAN::ClassicPack> feedback_frame_{
-      LibXR::CAN::ClassicPack{}};  ///< 最新的反馈帧 Latest feedback frame
+  LibXR::LatestSnapshot<TimedPack> feedback_frame_{TimedPack{}};
 
   static inline LibXR::Mutex bus_state_registry_mutex_{};  ///< 注册表互斥锁 Registry lock
   static inline BusState* bus_state_registry_head_{};      ///< 注册表头 Registry head
@@ -358,7 +363,10 @@ class RMMotorAncient : public Motor
                          const LibXR::CAN::ClassicPack& pack)
   {
     UNUSED(in_isr);
-    self->feedback_frame_.Store(pack);
+    // 无效帧也要覆盖旧帧，禁止沿用旧时间戳。 / Invalidate the previous sample on bad DLC.
+    self->feedback_frame_.Store(pack.dlc == 8U
+                                    ? TimedPack{pack, LibXR::Timebase::GetMicroseconds()}
+                                    : TimedPack{});
   }
 
   /**
